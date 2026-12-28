@@ -1,5 +1,5 @@
 //! Потоковое декодирование MP3 (`nanomp3`), линейный ресемплинг до 48 кГц,
-//! вывод в `aplay`/`mini1-pcm` и MD5-подпись для лёгких Lua-плагинов музыки.
+//! вывод в `pacat`/`aplay`/`mini1-pcm` и MD5-подпись для лёгких Lua-плагинов музыки.
 
 use futures_util::StreamExt;
 use reqwest::StatusCode;
@@ -344,6 +344,7 @@ impl Drop for Aplay {
 }
 
 pub(crate) fn mini1_helper(data: &Path) -> Option<PathBuf> {
+    if crate::capsula::ENABLED { return None; }
     data.join("mini1-pcm")
         .is_file()
         .then(|| data.join("mini1-pcm"))
@@ -370,6 +371,11 @@ pub(crate) fn output_command(helper: Option<&Path>) -> tokio::process::Command {
 }
 
 fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::process::Command {
+    // На Капсуле только PulseAudio master учитывает системную громкость и mute.
+    // Если pacat недоступен, прерываем воспроизведение без перехода на ALSA.
+    if crate::capsula::ENABLED {
+        return crate::capsula::music_playback().into();
+    }
     match (bt_pcm, helper) {
         (Some(dev), _) => {
             let aplay = if Path::new("/usr/bin/aplay").exists() {
@@ -408,7 +414,7 @@ fn output_for_device(helper: Option<&Path>, bt_pcm: Option<&str>) -> tokio::proc
 async fn write_audio(stdin: &mut tokio::process::ChildStdin, data: &[u8]) -> io::Result<()> {
     tokio::time::timeout(Duration::from_secs(3), stdin.write_all(data))
         .await
-        .map_err(|_| io::Error::other("ALSA не принимает звук"))?
+        .map_err(|_| io::Error::other("Аудиовыход не принимает звук"))?
 }
 
 /// Потоковый линейный ресемплер `src_rate -> 48000` для интерливированного стерео.
@@ -980,8 +986,8 @@ async fn stream_mp3(
                 .stderr(Stdio::null())
                 .kill_on_drop(true)
                 .spawn()
-                .map_err(|e| format!("Не удалось запустить aplay: {e}"))?;
-            let pipe = c.stdin.take().ok_or("Нет входа aplay")?;
+                .map_err(|e| format!("Не удалось запустить аудиовыход: {e}"))?;
+            let pipe = c.stdin.take().ok_or("Нет входа аудиовыхода")?;
             stdin = Some(pipe);
             player_guard = Some(Aplay(Some(c)));
             next_write = Instant::now();
@@ -1038,6 +1044,22 @@ async fn stream_mp3(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(feature = "capsula")]
+    #[test]
+    fn capsula_music_always_uses_pulse_master() {
+        for route in [None, Some("bluealsa")] {
+            let cmd = output_for_device(None, route);
+            let cmd = cmd.as_std();
+            assert_eq!(cmd.get_program(), "pacat");
+            let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+            assert!(args.windows(2).any(|pair| pair == ["-d", "master"]));
+            for arg in ["--playback", "--raw", "--format=s16le", "--channels=2", "--rate=48000"] {
+                assert!(args.contains(&arg));
+            }
+            assert!(!args.iter().any(|arg| arg.starts_with("--volume")));
+        }
+    }
 
     #[test]
     fn channel_check_has_separate_quiet_left_then_right_notes() {

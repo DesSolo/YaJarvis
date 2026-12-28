@@ -48,6 +48,16 @@ impl Detector {
         }
     }
 
+    /// One independent instance of the built-in keyword for microphone arrays.
+    pub fn builtin_jarvis() -> Self {
+        let model = Kws::load(crate::wake_profiles::BUILTIN_JARVIS, Box::new(|| 10))
+            .expect("embedded Jarvis KWS");
+        let slot = WakeSlot {
+            key: "jarvis".into(), phrase: DEFAULT_PHRASE.into(), profile_id: None, is_default: true,
+        };
+        Self { extra_kws: vec![(model, slot)], ..Self::empty() }
+    }
+
     pub fn has_slots(&self) -> bool {
         self.multi_oww.as_ref().is_some_and(|(_, slots)| !slots.is_empty())
             || !self.extra_kws.is_empty()

@@ -2312,7 +2312,11 @@ impl St {
             mini1.paint(pixels);
         }
         for c in self.chans.iter_mut() {
-            let s = Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t);
+            let s = if crate::capsula::ENABLED && groups == 12 && matches!(mode, Mode::Listening | Mode::Thinking | Mode::Speaking) {
+                crate::capsula::ring::intensity(mode, c.group, t, self.hear, level)
+            } else {
+                Self::shape_at(mode, groups, lvl_elapsed, level, doa, c.group, t)
+            };
             let v = gamma_brightness(pal[c.color_idx] * s * self.dim, c.max);
             if v != c.last {
                 write(&c.path, v);
@@ -2335,6 +2339,14 @@ impl Leds {
         let mut entries: Vec<PathBuf> = std::fs::read_dir(sys).map(|d| d.flatten().map(|e| e.path()).collect()).unwrap_or_default();
         entries.sort();
         for e in entries {
+            if crate::capsula::ENABLED && sys == Path::new("/sys/class/leds") {
+                if let Some((group, color)) = crate::capsula::channel(&e.file_name().unwrap_or_default().to_string_lossy()) {
+                    groups.insert(group.to_string(), group);
+                    chans.push(Chan { path: e.join("brightness"), color: color.into(), color_idx: color_idx(color),
+                        max: read_int(&e.join("max_brightness")).clamp(1,255), group, last: -1, trig: String::new() });
+                }
+                continue;
+            }
             let name = e.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
             let Some(color) = ["red", "green", "blue", "white"].iter().rev().find(|c| name.contains(*c))
                 .or_else(|| (is_pro_light(&name) && name.contains("clock")).then_some(&"white"))
@@ -2760,7 +2772,7 @@ impl Leds {
     /// Громкость голоса в микрофоне (0..1), пока Джарвис слушает — линия на часах Мини 3.
     pub fn hear(&self, v: f64) {
         let mut st = self.inner.st.lock().unwrap();
-        if !st.clock.is_empty() {
+        if crate::capsula::ENABLED || !st.clock.is_empty() {
             st.hear_t = st.hear_t.max(v.min(1.0));
         }
     }
@@ -3376,6 +3388,13 @@ impl Inner {
             st.hear = 0.0;
             st.hear_t = 0.0;
             st.take_triggers();
+        }
+        if crate::capsula::ENABLED {
+            log::info!("capsula_ring mode={}", mode.name());
+            if mode == Mode::Listening {
+                st.hear = 0.0;
+                st.hear_t = 0.0;
+            }
         }
         st.mode = mode;
         if mode != Mode::Off {

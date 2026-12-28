@@ -1525,7 +1525,7 @@ impl Engine {
     }
 
     /// Слушать микрофон в своём потоке: слово, звук в разговор, перебивание.
-    pub fn run(self: &Arc<Self>, mut det: Detector) {
+    fn start_station_spotters(self: &Arc<Self>) {
         let w = Arc::downgrade(self);
         if let Some(c) = crate::cmdspot::CmdSpotter::new(
             &self.data,
@@ -1606,6 +1606,10 @@ impl Engine {
                 let _ = self.intonation.set(v);
             }
         }
+    }
+
+    pub fn run(self: &Arc<Self>, mut det: Detector) {
+        if !crate::capsula::ENABLED { self.start_station_spotters(); }
         {
             // фразы-активаторы держим свежими, чтобы первая же активация их знала
             let w = Arc::downgrade(self);
@@ -1667,7 +1671,9 @@ impl Engine {
             .name("engine".into())
             .stack_size(512 * 1024)
             .spawn(move || {
-                let (_, rx) = e.mic.subscribe(256);
+                let rx = e.mic.engine_frames();
+                let compare = crate::capsula::ENABLED && std::env::var_os("CAPSULA_COMPARE_KWS").is_some();
+                let mut array = crate::capsula::input::ArrayDetector::new(compare);
                 let mut batch = crate::training_io::AudioBatch::default();
                 let mut activity = InputActivity::default();
                 let mut voice_proc: Option<VoiceProcessor> = None;
@@ -1680,13 +1686,14 @@ impl Engine {
                 let bnr_wake = !e.data.join("no-bnr-wake").exists();
                 let mut det_bnr: Option<crate::wake::Detector> = None;
                 let mut wake_trace = crate::wake::WakeTrace::default();
+                let mut meter = crate::capsula::input::Meter::default();
                 let mut reported_input = false;
                 if e.mic.is_muted() {
                     log::info!("слово активации: при запуске микрофон выключен");
                 } else if !e.store.wake_enabled() {
                     log::info!("слово активации: при запуске голосовая активация выключена");
                 }
-                for raw in rx {
+                for (raw, input, channels) in rx {
                     let training_enabled = e.host.wake_training();
                     if let Some(replacement) = e.listener.take_reload(&e.data, &e.store, training_enabled) {
                         det = replacement;
@@ -1874,7 +1881,35 @@ impl Engine {
                             // детектора до того, как слово сможет перебить ответ.
                             min_prob: if live.is_some() && e.player.playing() && e.st.lock().unwrap().playback_started_at.is_some() { WAKE_INTERRUPT_MIN_PROB } else { 0.0 },
                         });
-                    let hit = if ready && enabled && !mic_muted { det.feed_in(&raw, tuning) } else { None };
+                    if crate::capsula::ENABLED && meter.switch(input) {
+                        array = crate::capsula::input::ArrayDetector::new(compare);
+                        det.reset();
+                        wake_trace = crate::wake::WakeTrace::default();
+                    }
+                    let evaluating = ready && enabled && !mic_muted;
+                    let (hit, prob) = if input != 0 {
+                        if let Some(mut channels) = channels.filter(|_| evaluating) {
+                            let gain = e.store.mic_gain_db();
+                            if input == crate::capsula::input::ALL {
+                                array.feed(&mut channels, gain, &mut meter)
+                            } else {
+                                array.single(&mut channels[0], gain);
+                                let hit = det.feed_secondary(&channels[0], tuning, true);
+                                (hit, det.last_prob())
+                            }
+                        } else {
+                            array = crate::capsula::input::ArrayDetector::new(compare);
+                            (None, 0.0)
+                        }
+                    } else {
+                        let hit = if !evaluating { None } else if crate::capsula::ENABLED {
+                            det.feed_secondary(&raw, tuning, false)
+                        } else { det.feed_in(&raw, tuning) };
+                        (hit, det.last_prob())
+                    };
+                    if crate::capsula::ENABLED {
+                        meter.observe(&raw, evaluating.then_some(prob), hit.is_some());
+                    }
                     if !reported_input && ready && enabled && !mic_muted
                         && raw.windows(2).any(|p| p[0] != p[1])
                     {
@@ -1922,7 +1957,6 @@ impl Engine {
                         }
                         continue;
                     }
-                    let prob = det.last_prob();
                     e.listener.last_prob.store(prob.to_bits(), Ordering::Relaxed);
                     let secondary = bnr.and_then(|_| det_bnr.as_ref()).map_or(0.0, |d| d.last_prob());
                     e.listener.secondary_prob.store(secondary.to_bits(), Ordering::Relaxed);
@@ -2103,7 +2137,7 @@ impl Engine {
                 }
             })
             .expect("поток движка");
-        self.watch_alice();
+        if !crate::capsula::ENABLED { self.watch_alice(); }
     }
 
     /// Системное сообщение колонки: сразу локальный сигнал (без сети и ключей — подтверждение есть всегда),
@@ -2849,6 +2883,11 @@ impl Engine {
         target: Option<crate::plugins::wake_access::Target>,
     ) {
         if self.mic.is_muted() {
+            return;
+        }
+        if crate::capsula::ENABLED && std::env::var_os("CAPSULA_WAKE_ONLY").is_some() {
+            log::info!("Капсула: активация {source}, p={prob:.3}");
+            self.leds.show(crate::led::Mode::Listening, "#00ff60", 70, std::time::Duration::from_millis(850));
             return;
         }
         if crate::multiroom::house::in_call() {
@@ -4087,6 +4126,7 @@ impl Engine {
         let mut out = None;
         let mut speaking = false;
         let mut was_working = false;
+        let mut waiting_light = false;
         let mut answered = false;
         let mut user_spoke = !by_word;
         let mut checked = 0i64;
@@ -4561,6 +4601,15 @@ impl Engine {
             } else if !working && was_working && !speaking && self.leds.phase() == Mode::Thinking {
                 self.leds.set(Mode::Listening);
                 events.listening("resume", None);
+            }
+            if crate::capsula::ENABLED {
+                let waiting = !speaking && !working && x.awaiting_voice();
+                if waiting && self.leds.phase() == Mode::Listening {
+                    self.leds.set(Mode::Thinking);
+                } else if waiting_light && !waiting && !working && !speaking && self.leds.phase() == Mode::Thinking {
+                    self.leds.set(Mode::Listening);
+                }
+                waiting_light = waiting;
             }
             was_working = working;
             if !speaking {

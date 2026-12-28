@@ -1389,7 +1389,11 @@ impl Store {
             Err(e) => return Err(e),
         };
         let Some(data) = data else {
-            let s = Settings { vol_scale: 2, ..Default::default() }; // новая установка — сразу в новой шкале громкости
+            let s = Settings {
+                vol_scale: 2, standalone_no_alice: crate::capsula::ENABLED,
+                update_auto: !crate::capsula::ENABLED, update_check: !crate::capsula::ENABLED,
+                ..Default::default()
+            }; // новая установка — сразу в новой шкале громкости
             let hot = Arc::new(Hot::new(&s));
             let st = Store { inner: Arc::new(RwLock::new(s)), path: Arc::new(path), hot };
             st.save(&st.inner.read().unwrap())?;

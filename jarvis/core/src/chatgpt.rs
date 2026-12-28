@@ -311,6 +311,10 @@ impl ChatGptSession {
 }
 
 impl Session for ChatGptSession {
+    fn awaiting_voice(&self) -> bool {
+        let turn = self.turn.lock().unwrap();
+        !turn.voice_logged && turn.waiting_since.is_some_and(|at| at.elapsed() < Duration::from_secs(10))
+    }
     fn interrupted(&self) -> bool {
         self.interrupted.swap(false, Ordering::AcqRel)
     }
@@ -362,6 +366,7 @@ impl Session for ChatGptSession {
 
 #[derive(Default)]
 struct TurnTiming {
+    waiting_since: Option<Instant>,
     user_at: Option<Instant>,
     bot_at: Option<Instant>,
     voice_logged: bool,
@@ -388,11 +393,15 @@ pub fn module_voice_event(p: Value) {
                 s.interrupted.store(true, Ordering::Release);
             }
         }
+        "speech_stopped" => {
+            s.turn.lock().unwrap().waiting_since = Some(Instant::now());
+        }
         "user" => {
             let finished = p.get("final").or(p.get("Final")).and_then(Value::as_bool) == Some(true);
             {
                 let mut turn = s.turn.lock().unwrap();
                 if !turn.receiving_user { *turn = TurnTiming::default(); }
+                if finished && !text.trim().is_empty() { turn.waiting_since = Some(Instant::now()); }
                 turn.receiving_user = !finished;
                 if turn.bot_at.is_none() && !turn.voice_logged { turn.user_at = Some(Instant::now()); }
             }
@@ -412,6 +421,7 @@ pub fn module_voice_event(p: Value) {
                 // Текст ответа и голос идут разными путями (канал событий и RTP): меряем, насколько
                 // голос отстаёт от текста, чтобы отличать медленный сервер от задержки на колонке.
                 let mut turn = s.turn.lock().unwrap();
+                turn.waiting_since = None;
                 if !turn.voice_logged && (turn.user_at.is_some() || turn.bot_at.is_some()) {
                     turn.voice_logged = true;
                     let now = Instant::now();

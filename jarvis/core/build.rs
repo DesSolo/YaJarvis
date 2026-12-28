@@ -18,6 +18,12 @@ fn emit_bundled_helper(cfg_name: &str, env_var: &str, active: bool) {
 }
 
 fn main() {
+    #[cfg(feature = "capsula")]
+    {
+        println!("cargo:rerun-if-changed=../../station/raw_wake.h");
+        println!("cargo:rerun-if-changed=src/capsula/raw_wake.c");
+        cc::Build::new().include("../../station").file("src/capsula/raw_wake.c").compile("raw_wake");
+    }
     println!("cargo:rerun-if-env-changed=JARVIS_TESTER_PACKAGES");
     embed_ui::embed_ui("panel", "JARVIS_UI", Some(gzip));
     let target_arch = std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default();

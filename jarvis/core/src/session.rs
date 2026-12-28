@@ -42,6 +42,8 @@ pub trait Session: Send + Sync {
     }
     /// Локально подтверждено начало новой фразы во время ответа.
     fn speech_onset(&self) {}
+    /// Visual hint only. Does not extend session timeouts or change turn handling.
+    fn awaiting_voice(&self) -> bool { false }
     /// Последний типизированный сбой голосовой сессии (если разговор прервался из-за ошибки).
     fn last_failure(&self) -> Option<crate::voice_error::VoiceFailure> {
         None

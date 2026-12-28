@@ -7,6 +7,7 @@ pub use jarvis_station::model::{Model, detect};
 pub fn station_model() -> &'static Model {
     static M: OnceLock<Model> = OnceLock::new();
     M.get_or_init(|| {
+        if crate::capsula::ENABLED { return Model { id: "capsula", name: "VK Капсула" }; }
         let read = |p: &str| std::fs::read_to_string(p).unwrap_or_default();
         // тип устройства Алисы (quasar.cfg: "deviceType") — запасной признак
         let cfg = read("/system/vendor/quasar/quasar.cfg");

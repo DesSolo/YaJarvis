@@ -2,6 +2,7 @@
 //! Голосовые движки, YouTube и подключения устанавливаются отдельными пакетами.
 #![recursion_limit = "256"]
 
+mod capsula;
 mod alice;
 mod alice_music;
 mod phrasespot;
@@ -104,9 +105,9 @@ struct Flags {
 
 fn flags() -> Flags {
     let mut f = Flags {
-        data: "/data/opt/jarvisd".into(),
+        data: if capsula::ENABLED { "/data/yajarvis" } else { "/data/opt/jarvisd" }.into(),
         mic: "/tmp/jarvisd/mic.sock".into(),
-        listen: ":8080".into(),
+        listen: if capsula::ENABLED { "127.0.0.1:8080" } else { ":8080" }.into(),
         listen_explicit: false,
     };
     let mut args = std::env::args().skip(1);
@@ -138,6 +139,10 @@ fn flags() -> Flags {
 }
 
 fn main() {
+    if capsula::ENABLED && std::env::args().nth(1).as_deref() == Some("capsula-ring-test") {
+        capsula::ring::demo();
+        return;
+    }
     if std::env::args().nth(1).as_deref() == Some("module-manifest") {
         let id = std::env::args().nth(2).unwrap_or_default();
         if let Some(m) = plugins::modules::manifests().into_iter().find(|m| m.id == id) {
@@ -535,18 +540,19 @@ async fn run(f: Flags, store: settings::Store) {
     };
     if cfg!(unix) {
         // Check the physical latch before the first frame can reach wake recognition.
-        let hardware = buttons::mic_switch();
+        let hardware = if capsula::ENABLED { None } else { buttons::mic_switch() };
         let saved = std::fs::read(f.data.join("mic-muted")).is_ok_and(|v| v == b"1");
         let muted = buttons::boot_muted(hardware::station_model().id, hardware, saved);
         if muted && !saved { buttons::persist_mic_muted(&f.data, hardware, true); }
         mic.set_muted(muted);
+        if capsula::ENABLED { capsula::input::init(&f.data); }
         mic.clone().run();
-        audio::MultiMic::run(f.mic.with_file_name("multi.sock"));
+        if !capsula::ENABLED { audio::MultiMic::run(f.mic.with_file_name("multi.sock")); }
     }
     #[cfg(unix)]
-    alice::watch_mic(mic.clone());
+    if !capsula::ENABLED { alice::watch_mic(mic.clone()); }
     let (listener, det) = wake::Listener::new(&f.data, &store, host.wake_training());
-    mini1::setup(&f.data);
+    if !capsula::ENABLED { mini1::setup(&f.data); }
     let player = {
         let st = store.clone();
         let sg = engine_cell.clone();
@@ -578,7 +584,7 @@ async fn run(f: Flags, store: settings::Store) {
     }
     leds.make_global();
     #[cfg(target_os = "linux")]
-    cradle::start(&f.data, &leds);
+    if !capsula::ENABLED { cradle::start(&f.data, &leds); }
     leds.set_muted(mic.is_muted());
     if leds.display_available() {
         leds.set_display_events(led_midi::load_events(&led_midi::events_dir(&f.data)));
@@ -648,7 +654,7 @@ async fn run(f: Flags, store: settings::Store) {
                 .map(std::time::Duration::from_secs_f64)
         }));
     }
-    if leds.available() {
+    if !capsula::ENABLED && leds.available() {
         // Кто рисует кольцо, громкость и музыку: сама Алиса или Джарвис.
         let (l, st, m) = (leds.clone(), store.clone(), music.clone());
         tokio::spawn(async move {
@@ -666,8 +672,8 @@ async fn run(f: Flags, store: settings::Store) {
     if let Err(e) = wake_profiles::sync_builtin(&f.data) {
         log::warn!("Не удалось обновить копию модели для экспорта: {e}");
     }
-    vqe_ctl::ensure_station_helpers(&f.data);
-    vqe_ctl::spawn_watchdog(store.clone(), f.data.clone(), mic.clone());
+    if !capsula::ENABLED { vqe_ctl::ensure_station_helpers(&f.data); }
+    if !capsula::ENABLED { vqe_ctl::spawn_watchdog(store.clone(), f.data.clone(), mic.clone()); }
     let bio = Arc::new(bio::BioStore::open(&f.data));
     let raw_mic = audio::spawn_raw_mic(f.mic.with_file_name("raw_mic.sock"));
     tokio::spawn(chatgpt::warm_loop(host.clone(), store.clone()));
@@ -776,9 +782,9 @@ async fn run(f: Flags, store: settings::Store) {
     });
     let tools = Arc::new(tools);
     let home_tools = tools.clone();
-    bluetooth::sync_settings(&store.get());
+    if !capsula::ENABLED { bluetooth::sync_settings(&store.get()); }
     #[cfg(unix)]
-    {
+    if !capsula::ENABLED {
         let mic_bt = mic.clone();
         bluetooth::spawn_supervisor(store.clone(), mic_bt);
         clock_sync::start();
@@ -801,19 +807,19 @@ async fn run(f: Flags, store: settings::Store) {
         raw_mic,
     );
     #[cfg(unix)]
-    speakervol::restore_saved_volume(&f.data, !store.with(|s| s.standalone_no_alice));
+    if !capsula::ENABLED { speakervol::restore_saved_volume(&f.data, !store.with(|s| s.standalone_no_alice)); }
     #[cfg(unix)]
-    if store.with(|s| s.standalone_no_alice) {
+    if !capsula::ENABLED && store.with(|s| s.standalone_no_alice) {
         led::clear_boot_ring();
         led::station_event("boot");
     }
     #[cfg(unix)]
-    bluetooth::keep_name(store.clone());
+    if !capsula::ENABLED { bluetooth::keep_name(store.clone()); }
     #[cfg(unix)]
-    tokio::spawn(bluetooth::media::watch(Arc::downgrade(&engine)));
+    if !capsula::ENABLED { tokio::spawn(bluetooth::media::watch(Arc::downgrade(&engine))); }
     #[cfg(unix)]
-    speakervol::watch_night(store.clone(), engine.leds.clone());
-    quasar_state::spawn(music.clone());
+    if !capsula::ENABLED { speakervol::watch_night(store.clone(), engine.leds.clone()); }
+    if !capsula::ENABLED { quasar_state::spawn(music.clone()); }
     let _ = engine_cell.set(Arc::downgrade(&engine));
     {
         let home = home::Home::open(f.data.clone());
@@ -1014,24 +1020,24 @@ async fn run(f: Flags, store: settings::Store) {
         );
         let e = Arc::downgrade(&engine);
         let duck_store = store.clone();
-        music::alice_duck_loop(
+        if !capsula::ENABLED { music::alice_duck_loop(
             music,
             move || e.upgrade().is_some_and(|e| e.ducks_music()),
             move || duck_store.with(|s| s.alice_duck),
-        );
+        ); }
     }
     memory.set_summarizer(Some(engine.summarizer()));
     log::info!("запуск: включаю распознавание");
     engine.run(det);
-    mic_stats::spawn_watch();
+    if !capsula::ENABLED { mic_stats::spawn_watch(); }
     mp3_stream::set_eq(store.with(|s| s.music_eq));
     mp3_stream::set_room(store.with(|s|s.room_eq));
     log::info!("запуск: готовлю веб-панель");
     wake_prep::start(timers.clone(), store.clone(), host.clone(), engine.clone());
     let app = web::Web::new(store.clone(), host.clone(), proxy, f.data.clone(), engine, timers, bio);
-    app.wifi_setup.spawn_boot_watchdog();
-    maintenance::spawn(&app);
-    watchdog::spawn(&app);
+    if !capsula::ENABLED { app.wifi_setup.spawn_boot_watchdog(); }
+    if !capsula::ENABLED { maintenance::spawn(&app); }
+    if !capsula::ENABLED { watchdog::spawn(&app); }
     #[cfg(target_os = "linux")]
     if matches!(hardware::station_model().id, "mini1" | "mini2") && buttons::mic_switch().is_none() {
         let device = app.clone();
@@ -1060,7 +1066,7 @@ async fn run(f: Flags, store: settings::Store) {
         });
     }
     #[cfg(unix)]
-    {
+    if !capsula::ENABLED {
         let app = app.clone();
         // Звонит будильник: касание «Алисы» ждёт, одно оно или двойное (выключить или отложить).
         let ringing = app.engine.clone();
@@ -1225,7 +1231,7 @@ async fn run(f: Flags, store: settings::Store) {
             }
         });
     }
-    tokio::spawn(counter::run(store.clone(), f.data.clone()));
+    if !capsula::ENABLED { tokio::spawn(counter::run(store.clone(), f.data.clone())); }
     if let Err(e) = web::serve(app, &f.listen, f.listen_explicit).await {
         log::info!("веб-настройки: {e}");
         host.stop_all().await;

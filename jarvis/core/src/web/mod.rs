@@ -164,6 +164,9 @@ pub fn router(app: App) -> Router {
         .route("/api/train/model", put(device::model).layer(DefaultBodyLimit::max(4<<20)))
         .route("/api/train/model/restore", post(device::restore))
         .route_layer(middleware::from_fn_with_state(app.clone(), wake_profiles::require_plugin));
+    let training = if crate::capsula::ENABLED {
+        training.route("/api/capsula/input", get(crate::capsula::input::status).put(crate::capsula::input::select))
+    } else { training };
     let api = Router::new().merge(training)
         .route("/api/state", get(state::state))
         .route("/api/hw/battery", post(device::battery))
@@ -400,6 +403,9 @@ pub(crate) fn local_ip(ip: IpAddr) -> bool {
 
 /// Общие правила для всех запросов.
 async fn guard(State(app): State<App>, ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+    if crate::capsula::ENABLED && crate::capsula::unsupported(req.uri().path()) {
+        return (StatusCode::NOT_IMPLEMENTED, "Недоступно на VK Капсуле").into_response();
+    }
     if app.store.with(|s| s.lan_only) && !local_ip(peer.ip()) {
         return (StatusCode::FORBIDDEN, "Доступ только из домашней сети").into_response();
     }
@@ -842,6 +848,10 @@ async fn audio_bridge_set_output(State(app): State<App>, Json(v): Json<Value>) -
 
 pub async fn serve(app: App, addr: &str, explicit: bool) -> std::io::Result<()> {
     let (listener, port, fallback) = bind_listener(addr, explicit, app.data_dir.join("no-alice").exists()).await?;
+    if crate::capsula::ENABLED {
+        log::info!("VK Капсула: панель на {}", listener.local_addr()?);
+        return axum::serve(listener, router(app).into_make_service_with_connect_info::<SocketAddr>()).await;
+    }
     remote_access::restore(&app.data_dir).await;
     crate::multiroom::restore(&app).await;
     crate::multiroom::house::start(&app);

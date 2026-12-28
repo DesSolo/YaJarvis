@@ -32,6 +32,7 @@ const DIRECT_MASTER_PCT: [i64; 11] = [0, 15, 25, 35, 45, 55, 65, 75, 85, 93, 100
 static MUTED: AtomicBool = AtomicBool::new(false);
 
 pub fn is_alice_available() -> bool {
+    if crate::capsula::ENABLED { return false; }
     std::net::TcpStream::connect_timeout(&([127, 0, 0, 1], 9875).into(), Duration::from_millis(300)).is_ok()
 }
 
@@ -658,6 +659,7 @@ fn run_amixer(tail: &[&str]) -> Result<std::process::Output, String> {
 
 /// Регулятор Master в процентах.
 fn master_percent() -> Option<i64> {
+    if crate::capsula::ENABLED { return crate::capsula::master(); }
     if crate::mini1::has_master() {
         return crate::mini1::master(None).ok().map(crate::mini1::pct);
     }
@@ -672,6 +674,7 @@ fn master_percent() -> Option<i64> {
 
 /// Master и его уровень в дБ: «Playback 140 [55%] [-23.00dB]».
 fn master_state() -> Option<(i64, Option<f64>)> {
+    if crate::capsula::ENABLED { return crate::capsula::master().map(|p| (p, None)); }
     if crate::mini1::has_master() {
         return crate::mini1::master(None).ok().map(|s| (crate::mini1::pct(s), None));
     }
@@ -966,6 +969,7 @@ pub fn duck_end() {
 /// Выставить Master одним запуском amixer и сразу узнать, какой процент получился
 /// (amixer печатает новое состояние; округление до шага регулятора видно только там).
 fn amixer_set_read(value: &str) -> Result<Option<i64>, String> {
+    if crate::capsula::ENABLED { crate::capsula::set_master(value)?; return Ok(crate::capsula::master()); }
     if crate::mini1::has_master() {
         return mini1_set_arg(value).map(|s| Some(crate::mini1::pct(s)));
     }
@@ -974,6 +978,7 @@ fn amixer_set_read(value: &str) -> Result<Option<i64>, String> {
 }
 
 fn amixer_set(args: &[&str]) -> Result<(), String> {
+    if crate::capsula::ENABLED { return crate::capsula::set_master(args.first().copied().unwrap_or_default()); }
     if crate::mini1::has_master() {
         let arg = args.first().copied().ok_or("пустая команда громкости")?;
         return mini1_set_arg(arg).map(|_| ());

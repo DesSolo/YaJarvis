@@ -2420,7 +2420,7 @@ mod tests {
         assert_eq!(r2, "Ок.");
 
         // Источник по умолчанию — Алиса: без названного плагина музыку отдаём ей.
-        tools.store.update::<std::io::Error>(|s| { s.music_source = "alice".into(); Ok(()) }).unwrap();
+        tools.store.update::<std::io::Error>(|s| { s.standalone_no_alice = false; s.music_source = "alice".into(); Ok(()) }).unwrap();
         let r3 = tools.call("play_music", r#"{"query":"моя волна","source":""}"#).await;
         assert!(r3.contains("alice_command"), "{r3}");
         assert_eq!(seen.lock().unwrap().len(), 2);

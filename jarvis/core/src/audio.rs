@@ -24,8 +24,12 @@ fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
 }
 
-/// Микрофон: датаграммы PCM s16le 16 кГц от vqe_tap.so, раздаются подписчикам.
+/// One or six synchronized raw microphone frames, before user gain, for wake detection only.
+pub type WakeChannels = Box<[[i16; 160]]>;
+pub type EngineFrame = (Frame, u8, Option<WakeChannels>);
+
 pub struct Mic {
+    engine: Mutex<Option<SyncSender<EngineFrame>>>,
     path: PathBuf,
     subs: Mutex<HashMap<u64, SyncSender<Frame>>>,
     next: AtomicU64,
@@ -43,6 +47,7 @@ pub struct Mic {
 impl Mic {
     pub fn new(path: PathBuf, gain_db: Box<dyn Fn() -> i64 + Send + Sync>) -> Arc<Mic> {
         Arc::new(Mic {
+            engine: Mutex::default(),
             path,
             subs: Mutex::default(),
             next: AtomicU64::new(0),
@@ -137,6 +142,7 @@ impl Mic {
         }
         #[cfg(target_os = "linux")]
         {
+            if crate::capsula::ENABLED { return "нет кадров от PulseAudio speex, проверьте parec".into(); }
             let no_mic = std::path::Path::new("/data/opt/jarvisd/no-mic").exists();
             let no_alice = !no_mic
                 && (std::path::Path::new("/data/opt/jarvisd/no-alice").exists()
@@ -183,13 +189,23 @@ impl Mic {
 
     /// Раздать кадр (из сокета или для тестов).
     pub fn publish(&self, pcm: Vec<i16>) {
+        self.publish_input(pcm, 0, None);
+    }
+
+    pub fn engine_frames(&self) -> Receiver<EngineFrame> {
+        let (tx, rx) = sync_channel(256);
+        *self.engine.lock().unwrap() = Some(tx);
+        rx
+    }
+
+    pub fn publish_input(&self, pcm: Vec<i16>, source: u8, channels: Option<WakeChannels>) {
         if self.is_external_override() {
             return;
         }
         if !self.is_muted() && pcm.windows(2).any(|s| s[0] != s[1]) {
             self.last_signal.store(now_ms(), Ordering::Relaxed);
         }
-        self.publish_inner(pcm);
+        self.publish_inner(pcm, source, channels);
     }
 
     /// Раздать кадр с внешнего источника (микрофон Bluetooth-гарнитуры).
@@ -198,16 +214,21 @@ impl Mic {
         // навсегда отключить встроенные микрофоны и watchdog.
         if self.external_until.fetch_update(Ordering::AcqRel, Ordering::Acquire, |until|
             (until != 0).then(|| now_ms() + 600)).is_err() { return; }
-        self.publish_inner(pcm);
+        self.publish_inner(pcm, 0, None);
     }
 
-    fn publish_inner(&self, mut pcm: Vec<i16>) {
+    fn publish_inner(&self, mut pcm: Vec<i16>, source: u8, mut channels: Option<WakeChannels>) {
         if self.muted.load(Ordering::Acquire) {
             pcm.fill(0);
+            channels = None;
         } else {
-            gain_pcm(&mut pcm, (self.gain_db)());
+            let gain = (self.gain_db)();
+            gain_pcm(&mut pcm, gain);
         }
         let f: Frame = pcm.into();
+        if let Some(tx) = self.engine.lock().unwrap().as_ref() {
+            let _ = tx.try_send((f.clone(), source, channels));
+        }
         self.seen.store(now_ms(), Ordering::Relaxed);
         self.frames.fetch_add(1, Ordering::Relaxed);
         let mut subs = self.subs.lock().unwrap();
@@ -221,7 +242,8 @@ impl Mic {
             .stack_size(128 * 1024)
             .spawn(move || {
                 loop {
-                    if let Err(e) = self.serve() {
+                    let result = if crate::capsula::ENABLED { crate::capsula::input::capture(&self) } else { self.serve() };
+                    if let Err(e) = result {
                         log::info!("микрофон: {e} — повтор через 3 с");
                     }
                     thread::sleep(Duration::from_secs(3));
@@ -526,14 +548,16 @@ impl Player {
         let generation = self.generation.load(Ordering::Acquire);
         let (up, out) = if rate > 0 && rate < OUT_RATE && OUT_RATE % rate == 0 { (Some(Upsampler::new(OUT_RATE / rate)), OUT_RATE) } else { (None, rate) };
         let bt_pcm = crate::bluetooth::output_pcm_for(role);
-        let bypass = if bt_pcm.is_none() && self.mini1_pcm.is_none() {
+        let bypass = if !crate::capsula::ENABLED && bt_pcm.is_none() && self.mini1_pcm.is_none() {
             if role != crate::bluetooth::AudioRole::Cue { crate::speakervol::duck_before_voice(); }
             crate::speakervol::duck_gain().zip(crate::speakervol::bypass_pcm())
         } else {
             None
         };
         let mut low_latency = false;
-        let mut cmd = if let Some(ref bt_dev) = bt_pcm {
+        let mut cmd = if crate::capsula::ENABLED && self.mini1_pcm.is_none() {
+            crate::capsula::playback(out)
+        } else if let Some(ref bt_dev) = bt_pcm {
             let mut cmd = Command::new(if Path::new("/usr/bin/aplay").exists() { "/usr/bin/aplay" } else { "aplay" });
             cmd.args(["-q", "-D", bt_dev, "-t", "raw", "-f", "S16_LE", "-r", &out.to_string(), "-c", "1"]);
             cmd
@@ -1470,6 +1494,7 @@ impl RawMicBuf {
 
 pub fn spawn_raw_mic(path: PathBuf) -> Arc<RawMicBuf> {
     let ring = RawMicBuf::new(16000 * 3);
+    if crate::capsula::ENABLED { return ring; }
     #[cfg(unix)]
     {
         let r = ring.clone();

@@ -82,6 +82,7 @@
   import { settingFor } from "#helpers/preferences.js";
   import House from "./House.svelte";
   import VoiceId from "./VoiceId.svelte";
+  import CapsulaInput from "./CapsulaInput.svelte";
   import Rooms from "./Rooms.svelte";
   import SystemSounds from "./SystemSounds.svelte";
   import BluetoothCard from "./BluetoothCard/BluetoothCard.svelte";
@@ -121,7 +122,7 @@
     else battery = null;
   });
   $effect(() => {
-    if (section === "wake") void checkMics();
+    if (section === "wake" && state.speaker?.model_id !== "capsula") void checkMics();
   });
   // Расписание открывается окном на главной; старые ссылки ведут туда.
   $effect(() => {
@@ -507,6 +508,9 @@
 {/snippet}
 
 {#snippet diagnosticsFields()}
+  {#if state.speaker?.model_id === "capsula"}
+    <CapsulaInput />
+  {:else}
   {@render toggle("Защита от ложных срабатываний", "counteractivation_enabled", !!settings.counteractivation_enabled,
     (value) => saveToggle("counteractivation_enabled", value, "Защита от ложных срабатываний включена", "Защита от ложных срабатываний выключена"),
     "Отличает живой голос от телевизора. Нужен модуль jarvis-bio.")}
@@ -523,6 +527,7 @@
       {/if}
     </small>
   </div>
+  {/if}
   {#if !state.speaker.wake_model}
     <p class="note">Модель слова ещё не установлена — пока Джарвиса можно позвать только кнопкой «Поговорить» на главной.</p>
   {/if}
