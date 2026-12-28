@@ -1,0 +1,54 @@
+#!/bin/sh
+# VK Capsula, Buildroot rcS / rcK
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+dir=/data/yajarvis
+lock=/tmp/yajarvis-starting
+umask 077
+
+running() {
+    for p in $(pidof jarvis); do
+        if [ "$(readlink /proc/$p/exe)" = "$dir/jarvis" ]; then
+            echo "$p"
+            return 0
+        fi
+    done
+    return 1
+}
+
+case "$1" in
+    start)
+        [ -x "$dir/jarvis" ] || exit 1
+        running >/dev/null && exit 0
+        mkdir "$lock" 2>/dev/null || exit 0
+        nohup /bin/sh "$0" ready </dev/null >>/tmp/capsula-jarvis.log 2>&1 &
+        ;;
+    ready)
+        trap 'rmdir "$lock" 2>/dev/null || :' EXIT
+        cd "$dir" || exit 1
+        n=0
+        while [ -d "$lock" ]; do
+            if pactl list short sources 2>/dev/null | grep -q '[[:space:]]mics[[:space:]]'; then
+                running >/dev/null && exit 0
+                unset CAPSULA_WAKE_ONLY CAPSULA_COMPARE_KWS
+                export CAPSULA_DIAGNOSTICS_DIR=/tmp/capsula-kws
+                mkdir -p "$CAPSULA_DIAGNOSTICS_DIR" || exit 1
+                [ -d "$lock" ] || exit 0
+                ./jarvis -data "$dir" -listen 127.0.0.1:8080 </dev/null &
+                sleep 1
+                exit 0
+            fi
+            n=$((n+1))
+            if [ "$n" -ge 60 ]; then
+                echo "YaJarvis: PulseAudio mics unavailable after 60s"
+                exit 1
+            fi
+            sleep 1
+        done
+        ;;
+    stop)
+        rmdir "$lock" 2>/dev/null || :
+        if p=$(running); then kill -TERM "$p"; fi
+        ;;
+    status) running ;;
+    *) exit 2 ;;
+esac
