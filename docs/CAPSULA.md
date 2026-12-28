@@ -2,11 +2,27 @@
 
 Ветка capsula-port, база YaJarvis 0.11.8 (6e88ee9). Профиль Cargo capsula рассчитан на Linux ARM64 с PulseAudio. Запускается вместе с voice-agent и не требует установки перехватчика Яндекс Станции. Установщик, загрузочные скрипты и образы Станции для этого профиля не подходят.
 
+## Подготовка
+
+Инструкция для первой установки с компьютера под Linux. Нужны Git, Android Platform Tools (ADB), curl и уже открытый root-доступ к Капсуле. Получение root и изменение прошивки здесь не рассматриваются. Подключайте колонку только в доверенной сети.
+
+Выполняйте команды на компьютере в одном терминале Bash. Для сетевого подключения сначала выполните `adb connect IP_КОЛОНКИ:5555`, подставив адрес колонки. Скопируйте идентификатор из первого столбца `adb devices`.
+
+```bash
+adb devices
+read -rp 'Идентификатор Капсулы из adb devices: ' DEVICE
+adb -s "$DEVICE" shell 'id -u; uname -m; df -h /data; pactl list short sources'
+```
+
+Проверьте, что UID равен `0`, архитектура — `aarch64`, а в списке источников есть `mics`. Если проверка не прошла, остановитесь. Убедитесь, что на разделе хватает места для бинарника и данных.
+
 ## Сборка
 
 На Linux нужны Rust с целью aarch64-unknown-linux-musl, Node 22.17+, npm, Zig (проверен 0.14.1), CMake 3.31, Ninja и libclang для bindgen. Если libclang установлен вне системных путей, задайте LIBCLANG_PATH. Скрипт собирает веб-панель и ядро, без упаковки Station.
 
 ```sh
+git clone --branch capsula-port https://github.com/DesSolo/YaJarvis.git
+cd YaJarvis
 rustup target add aarch64-unknown-linux-musl
 npm ci
 CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 scripts/capsula-build.sh
@@ -15,9 +31,60 @@ cargo test --locked --manifest-path jarvis/Cargo.toml -p jarvis --features capsu
 
 Артефакт лежит в jarvis/target/aarch64-unknown-linux-musl/release/jarvis. Для обновления нужно свободное место под вторую копию. Сначала загрузите её под новым именем и сравните SHA-256. Перед заменой остановите только текущий процесс YaJarvis.
 
+## Первая установка
+
+Из корня репозитория выполните блок целиком. Он создаст закрытый каталог данных и проверит SHA-256 перед запуском. Если каталог уже есть, команда остановится. Не удаляйте существующие данные для повторной установки.
+
+```bash
+(
+  set -eu
+  bin=jarvis/target/aarch64-unknown-linux-musl/release/jarvis
+  sha=$(sha256sum "$bin")
+  adb -s "$DEVICE" shell 'umask 077; mkdir /data/yajarvis'
+  adb -s "$DEVICE" push "$bin" /data/yajarvis/jarvis.new
+  remote=$(adb -s "$DEVICE" shell 'sha256sum /data/yajarvis/jarvis.new')
+  test "${sha%% *}" = "${remote%% *}" || { echo 'Ошибка SHA-256'; exit 1; }
+  adb -s "$DEVICE" shell 'cd /data/yajarvis && chmod 755 jarvis.new && mv jarvis.new jarvis'
+)
+```
+
+Для первого запуска используйте локальную проверку активации без диалога. Этот режим не блокирует сетевые подключения приложения.
+
+```bash
+adb -s "$DEVICE" shell 'cd /data/yajarvis || exit 1
+umask 077
+export CAPSULA_WAKE_ONLY=1
+nohup ./jarvis -data /data/yajarvis -listen 127.0.0.1:8080 </dev/null >/tmp/capsula-jarvis.log 2>&1 &'
+adb -s "$DEVICE" forward tcp:45527 tcp:8080
+curl -fsS http://127.0.0.1:45527/healthz
+```
+
+Если процесс ещё запускается, повторите команду curl через несколько секунд. Откройте [панель](http://127.0.0.1:45527/) и задайте пароль в первые 30 минут. При обращении «Джарвис» кольцо должно ненадолго загореться зелёным. Проверьте аппаратное отключение микрофонов в [диагностике](#выбор-микрофона-и-диагностика) для Speex и всех шести каналов. Если при отключении видна реакция на голос, оставьте облачную обработку выключенной.
+
+Перед обычным запуском остановите тестовый экземпляр и убедитесь, что повторная проверка не выводит его PID.
+
+```bash
+adb -s "$DEVICE" shell 'for p in $(pidof jarvis); do
+  if [ "$(readlink /proc/$p/exe)" = /data/yajarvis/jarvis ]; then kill -TERM "$p"; fi
+done'
+adb -s "$DEVICE" shell 'pidof jarvis || true'
+```
+
 ## Автозапуск
 
-На Капсуле установлен [S99yajarvis](../scripts/S99yajarvis) в /etc/init.d с правами 755. При загрузке он ждёт источник mics до 60 секунд в фоне. Управление из оболочки колонки выполняется командами `/etc/init.d/S99yajarvis status`, `/etc/init.d/S99yajarvis start` и `/etc/init.d/S99yajarvis stop`. Для отключения автозапуска перенесите скрипт из /etc/init.d в /data/yajarvis. После перезагрузки может потребоваться восстановить проброс ADB на компьютере.
+Этот шаг включает обычный режим с диалогом. Для него нужен настроенный провайдер. Если на прошивке каталог `/etc/init.d` доступен только для чтения, используйте [ручной запуск](#ручной-запуск).
+
+```bash
+(
+  set -eu
+  adb -s "$DEVICE" push scripts/S99yajarvis /data/yajarvis/S99yajarvis
+  adb -s "$DEVICE" shell 'cd /etc/init.d && test ! -e S99yajarvis && cp /data/yajarvis/S99yajarvis . && chmod 755 S99yajarvis && ./S99yajarvis start'
+)
+```
+
+После запуска проверьте `adb -s "$DEVICE" shell /etc/init.d/S99yajarvis status` и повторите проверку `/healthz`.
+
+После установки на Капсуле находится [S99yajarvis](../scripts/S99yajarvis) в /etc/init.d с правами 755. При загрузке он ждёт источник mics до 60 секунд в фоне. Управление из оболочки колонки выполняется командами `/etc/init.d/S99yajarvis status`, `/etc/init.d/S99yajarvis start` и `/etc/init.d/S99yajarvis stop`. Для отключения автозапуска после остановки службы переименуйте скрипт в `/etc/init.d/disabled-yajarvis`. После перезагрузки может потребоваться восстановить проброс ADB на компьютере.
 
 ## Ручной запуск
 
