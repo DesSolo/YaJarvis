@@ -64,16 +64,63 @@ pub fn classify(status: u16, p: &Value, retry: i64) -> Option<Failure> {
         retry: retry.clamp(1, 86400),
     })
 }
+fn diagnostic(status: u16, p: &Value, retry: Option<i64>) -> String {
+    // Do not log arbitrary upstream strings, response bodies, or headers.
+    let mut reason = "unknown";
+    for field in [
+        "/error/code",
+        "/detail/code",
+        "/code",
+        "/error/type",
+        "/detail/type",
+        "/error",
+        "/detail",
+    ] {
+        if let Some(value) = p.pointer(field).and_then(Value::as_str) {
+            match value {
+                "rate_limit_exceeded"
+                | "usage_limit_reached"
+                | "insufficient_quota"
+                | "quota_exceeded"
+                | "voice_usage_limit_reached"
+                | "too_many_requests"
+                | "subscription_required"
+                | "not_entitled"
+                | "voice_not_available"
+                | "invalid_grant"
+                | "invalid_token"
+                | "token_expired"
+                | "unsupported_country_region_territory"
+                | "access_denied" => {
+                    reason = value;
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let number = |name: &str| {
+        [&p["error"], &p["detail"], p]
+            .iter()
+            .find_map(|v| v[name].as_u64())
+    };
+    format!(
+        "chatgpt_http status={status} reason={reason} retry_after_s={retry:?} resets_at={:?} resets_in_seconds={:?}",
+        number("resets_at"),
+        number("resets_in_seconds")
+    )
+}
+
 pub(crate) async fn read_body(
     mut response: reqwest::Response,
 ) -> (reqwest::StatusCode, i64, Option<Value>) {
     let status = response.status();
-    let retry = response
+    let retry_header = response
         .headers()
         .get("Retry-After")
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(60);
+        .and_then(|s| s.parse().ok());
+    let retry = retry_header.unwrap_or(60);
     let mut bytes = Vec::new();
     loop {
         match response.chunk().await {
@@ -87,7 +134,16 @@ pub(crate) async fn read_body(
             Err(_) => return (status, retry, None),
         }
     }
-    (status, retry, serde_json::from_slice::<Value>(&bytes).ok())
+    let payload = serde_json::from_slice::<Value>(&bytes).ok();
+    eprintln!(
+        "{}",
+        diagnostic(
+            status.as_u16(),
+            payload.as_ref().unwrap_or(&Value::Null),
+            retry_header
+        )
+    );
+    (status, retry, payload)
 }
 pub async fn rejected(response: reqwest::Response) -> String {
     let (status, retry, payload) = read_body(response).await;
@@ -117,6 +173,17 @@ mod tests {
             .is_none()
         );
         assert!(classify(400, &json!({"error":{"code":"invalid_voice"}}), 60).is_none());
+    }
+    #[test]
+    fn diagnostic_only_reports_known_codes_and_server_timing() {
+        let p = json!({"error":{"code":"private","type":"usage_limit_reached","resets_at":123,"message":"private"}});
+        let line = diagnostic(429, &p, None);
+        assert!(line.contains("reason=usage_limit_reached retry_after_s=None resets_at=Some(123)"));
+        assert!(!line.contains("private"));
+        assert!(
+            diagnostic(429, &json!({"detail":"private"}), Some(42))
+                .contains("reason=unknown retry_after_s=Some(42)")
+        );
     }
     #[test]
     fn confirmed_account_errors_and_retry() {
